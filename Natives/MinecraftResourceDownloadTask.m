@@ -92,17 +92,44 @@
 }
 
 - (void)downloadVersionMetadata:(NSDictionary *)version success:(void (^)())success {
-    // Download base json
+    // Resolve launcher aliases (latest-release/latest-snapshot) to real Mojang IDs.
     NSString *versionStr = version[@"id"];
+    BOOL isLatestAlias = [versionStr isEqualToString:@"latest-release"] ||
+                         [versionStr isEqualToString:@"latest-snapshot"];
     if ([versionStr isEqualToString:@"latest-release"]) {
         versionStr = getPrefObject(@"internal.latest_version.release");
     } else if ([versionStr isEqualToString:@"latest-snapshot"]) {
         versionStr = getPrefObject(@"internal.latest_version.snapshot");
     }
 
-    NSString *path = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", getenv("GAME_DIR"), versionStr];
-    // Find it again to resolve latest-*
+    // The preference can be empty when the manifest request has not populated it yet.
+    // Fall back to the first matching real version in the already-loaded manifest.
+    if (versionStr.length == 0 && isLatestAlias) {
+        NSString *wantedType = [version[@"id"] isEqualToString:@"latest-release"] ? @"release" : @"snapshot";
+        for (NSDictionary *candidate in remoteVersionList) {
+            if ([candidate[@"type"] isEqualToString:wantedType] &&
+                [candidate[@"id"] isKindOfClass:NSString.class] &&
+                [candidate[@"id"] length] > 0 &&
+                ![candidate[@"id"] hasPrefix:@"latest-"]) {
+                versionStr = candidate[@"id"];
+                break;
+            }
+        }
+    }
+
+    if (versionStr.length == 0) {
+        [self finishDownloadWithErrorString:@"Couldn't determine the Minecraft version ID. Refresh the version list and try again."];
+        return;
+    }
+
+    // Find it again to resolve latest-* aliases and obtain Mojang's metadata URL.
     version = (id)[MinecraftResourceUtils findVersion:versionStr inList:remoteVersionList];
+    if (isLatestAlias && !version) {
+        [self finishDownloadWithErrorString:[NSString stringWithFormat:@"Minecraft version %@ is not present in the downloaded version manifest. Refresh the version list and try again.", versionStr]];
+        return;
+    }
+
+    NSString *path = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", getenv("GAME_DIR"), versionStr];
 
     void(^completionBlock)(void) = ^{
         self.metadata = parseJSONFromFile(path);
@@ -122,13 +149,17 @@
     };
 
     if (!version) {
-        // This is likely local version, check if json exists and has inheritsFrom
+        // This is likely a local version; check its JSON and resolve its inherited base.
         NSMutableDictionary *json = parseJSONFromFile(path);
         if (json[@"NSErrorObject"]) {
             [self finishDownloadWithErrorString:[json[@"NSErrorObject"] localizedDescription]];
             return;
         } else if (json[@"inheritsFrom"]) {
             version = (id)[MinecraftResourceUtils findVersion:json[@"inheritsFrom"] inList:remoteVersionList];
+            if (!version) {
+                [self finishDownloadWithErrorString:[NSString stringWithFormat:@"The parent Minecraft version %@ for this installation is missing from the version manifest.", json[@"inheritsFrom"]]];
+                return;
+            }
             path = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", getenv("GAME_DIR"), json[@"inheritsFrom"]];
         } else {
             completionBlock();
@@ -136,8 +167,11 @@
         }
     }
 
-    versionStr = version[@"id"];
     NSString *url = version[@"url"];
+    if (![url isKindOfClass:NSString.class] || url.length == 0) {
+        [self finishDownloadWithErrorString:[NSString stringWithFormat:@"Minecraft version %@ has no metadata download URL.", versionStr]];
+        return;
+    }
     NSString *sha = url.stringByDeletingLastPathComponent.lastPathComponent;
     NSUInteger size = [version[@"size"] unsignedLongLongValue];
 
